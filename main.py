@@ -2,7 +2,8 @@
 
 Strategy (long only, one position at a time):
   - Entry: the close breaks above the highest high of the previous 480 one-minute bars
-    (an 8-hour breakout). Buy 95% of cash (capped by the weight room).
+    (an 8-hour breakout), unless the breakout bar itself is an exhaustion spike
+    (high-low range over 1.5% of close). Buy 95% of cash (capped by the weight room).
   - Exit: the close falls 2.0% below the highest close since entry (trailing stop),
     or below the lowest low of the previous 240 bars (4-hour breakdown). Sell everything.
   - After an exit, wait 90 bars before entering again (cooldown against whipsaw churn).
@@ -31,6 +32,9 @@ SIZE_FRAC = 0.95        # fraction of cash spent on a breakout entry
 FALLBACK_BAR = 1100     # scored bar by which at least one trade must have happened
 FALLBACK_FRAC = 0.10    # fraction of cash spent on the fallback entry
 MAX_SLIPPAGE_BPS = 250  # generous bound: 1m moves rarely exceed this; avoids rejected fills
+MAX_ENTRY_RANGE = 0.015  # skip breakout entries on exhaustion spikes: a bar whose
+# high-low range exceeds 1.5% of its close usually marks a blow-off move that
+# reverses before the next-bar fill can capture it
 
 
 class Bot:
@@ -68,13 +72,22 @@ class Bot:
     def on_batch(self, state, batch):
         bar = None
         for b in batch["bars"]:
-            if b["symbol"] == self.symbol:
+            if b.get("symbol") == self.symbol:
                 bar = b
                 break
         if bar is None:
             return []
 
-        close = int(bar["c"]) / self.price_div
+        # Skip malformed bars instead of crashing the run: a single bad record
+        # must never take the bot offline for the rest of the race.
+        try:
+            close = int(bar["c"]) / self.price_div
+            bar_high = int(bar["h"]) / self.price_div
+            bar_low = int(bar["l"]) / self.price_div
+        except (KeyError, TypeError, ValueError):
+            return []
+        if close <= 0 or bar_high < bar_low:
+            return []
         scored_seq = state.seq - state.warmup_bars
         holding = state.positions.get(self.symbol)
         held = holding is not None and holding.qty > 0
@@ -103,13 +116,14 @@ class Bot:
                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
                     }]
             elif scored_seq > self.cool_until and len(self.highs) >= ENTRY_BARS \
-                    and close > max(self.highs[-ENTRY_BARS:]):
+                    and close > max(self.highs[-ENTRY_BARS:]) \
+                    and (bar_high - bar_low) <= close * MAX_ENTRY_RANGE:
                 orders = self._buy(state, SIZE_FRAC)
             elif not self.traded and scored_seq >= FALLBACK_BAR:
                 orders = self._buy(state, FALLBACK_FRAC)
 
-        self.highs.append(int(bar["h"]) / self.price_div)
-        self.lows.append(int(bar["l"]) / self.price_div)
+        self.highs.append(bar_high)
+        self.lows.append(bar_low)
         return orders
 
 
